@@ -1,0 +1,128 @@
+name: Build LONG SUPRA X APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extract source ZIP if project is not already present
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! find . -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path './.git/*' -print -quit | grep -q .; then
+            ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*STABLE_GITHUB*.zip' -print -quit)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*supra*.zip' -print -quit)"
+            fi
+            if [ -z "$ZIP_FILE" ]; then
+              echo 'ERROR: No Android Gradle project or source ZIP found.'
+              exit 1
+            fi
+            mkdir -p extracted_source
+            unzip -oq "$ZIP_FILE" -d extracted_source
+          fi
+
+      - name: Configure Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          test -d "$SDK_ROOT" || { echo "Android SDK not found: $SDK_ROOT"; exit 1; }
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          if [ -z "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager || true)"; fi
+          test -n "$SDKMANAGER" || { echo 'sdkmanager not found'; exit 1; }
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          bash "$SDKMANAGER" --version
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set -o pipefail
+          yes | bash "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses || true
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          bash "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Locate Android project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS_FILE="$(find . -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path './.git/*' -not -path '*/.gradle/*' -print -quit)"
+          test -n "$SETTINGS_FILE" || { echo 'settings.gradle not found'; exit 1; }
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          test -f "$PROJECT_DIR/app/build.gradle" -o -f "$PROJECT_DIR/app/build.gradle.kts" || {
+            echo "app Gradle file missing in $PROJECT_DIR"; exit 1;
+          }
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Build APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace clean assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
+
+      - name: Collect APK
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR='${{ steps.project.outputs.dir }}'
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$APK" || { echo 'APK was not generated'; exit 1; }
+          mkdir -p dist
+          cp "$APK" dist/LONG_SUPRA_X_V22_PRO-debug.apk
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LONG-SUPRA-X-V22-PRO-APK
+          path: dist/LONG_SUPRA_X_V22_PRO-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Gradle diagnostics
+        if: always() && hashFiles('gradle-build.log') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: LONG-SUPRA-X-build-diagnostics
+          path: gradle-build.log
+          if-no-files-found: ignore
+          retention-days: 7
